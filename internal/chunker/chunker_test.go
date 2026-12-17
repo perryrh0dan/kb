@@ -8,6 +8,35 @@ import (
 	"github.com/user/kb/internal/chunker"
 )
 
+func TestCapOversizedDocument(t *testing.T) {
+	if _, err := chunker.New(8, 7).Split(strings.Repeat("hi ", 10000)); err == nil {
+		t.Fatal("unbounded chunk count")
+	}
+}
+
+func TestCodeAndTableBlocks(t *testing.T) {
+	text := "# Main\nDetails\n\n```sh\n# not heading\n```\n\nText\n\n| A | B |\n|---|---|\n| a | b |\n"
+	blocks := chunker.Blocks(text, true, false)
+	var b strings.Builder
+	for _, v := range blocks {
+		if v.Heading != "Main" {
+			t.Fatal(v)
+		}
+		b.WriteString(v.Body)
+	}
+	if len(blocks) < 4 || b.String() != text {
+		t.Fatal(blocks)
+	}
+}
+
+func TestLosslessSplit(t *testing.T) {
+	text := strings.Repeat("# Über\n\nA. B. C.\n\tcode()\n", 20)
+	parts, err := chunker.New(20, 0).Split(text)
+	if err != nil || strings.Join(parts, "") != text {
+		t.Fatal("lost punctuation or whitespace", err)
+	}
+}
+
 func TestSplitShortText(t *testing.T) {
 	c := chunker.New(512, 50)
 	chunks, err := c.Split("Hello world")
@@ -97,4 +126,3 @@ func TestSeparatorPreservedInChunk(t *testing.T) {
 		t.Errorf("chunks missing expected content: %v", chunks)
 	}
 }
-

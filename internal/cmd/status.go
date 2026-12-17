@@ -16,8 +16,12 @@ var statusCmd = &cobra.Command{
 	RunE:  runStatus,
 }
 
+func openStore() (store.Store, error) {
+	return store.OpenWithOptions(cfg.DB.Path, cfg.Embedder.Dimensions, cfg.Embedder.Provider+":"+cfg.Embedder.Model, cfg.DB.BinaryCandidates)
+}
+
 func runStatus(cmd *cobra.Command, args []string) error {
-	st, err := store.NewSQLite(cfg.DB.Path)
+	st, err := openStore()
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
@@ -50,5 +54,17 @@ var configInitCmd = &cobra.Command{
 }
 
 func init() {
+	rootCmd.AddCommand(&cobra.Command{Use: "doctor", Short: "Check SQLite and index consistency", RunE: func(cmd *cobra.Command, _ []string) error {
+		st, err := openStore()
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		if err := st.Check(cmd.Context()); err != nil {
+			return err
+		}
+		fmt.Println("SQLite and index counts OK")
+		return nil
+	}})
 	configCmd.AddCommand(configInitCmd)
 }

@@ -12,6 +12,17 @@ import (
 	oaiemb "github.com/user/kb/internal/embedder/openai"
 )
 
+func TestRejectIncompleteBatch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+	}))
+	defer srv.Close()
+	emb, _ := oaiemb.NewWithBaseURL(config.EmbedderConfig{Model: "m"}, "test", srv.URL)
+	if _, err := emb.Embed(context.Background(), []string{"text"}); err == nil {
+		t.Fatal("accepted incomplete batch")
+	}
+}
+
 func TestEmbed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		resp := map[string]interface{}{

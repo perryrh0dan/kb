@@ -10,6 +10,15 @@ import (
 	"github.com/user/kb/internal/adapters/file"
 )
 
+func scan(t *testing.T, src adapters.Source) []adapters.DocumentMeta {
+	t.Helper()
+	var metas []adapters.DocumentMeta
+	if err := src.Scan(context.Background(), func(m adapters.DocumentMeta) { metas = append(metas, m) }); err != nil {
+		t.Fatal(err)
+	}
+	return metas
+}
+
 func TestFileAdapterScanFindsMarkdown(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "a.md"), []byte("# Hello\nworld"), 0644)
@@ -17,14 +26,7 @@ func TestFileAdapterScanFindsMarkdown(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "c.go"), []byte("package main"), 0644)
 
 	src := file.New(dir, false, []string{"md", "txt"}, file.Options{})
-	ch, err := src.Scan(context.Background())
-	if err != nil {
-		t.Fatalf("Scan: %v", err)
-	}
-	var metas []adapters.DocumentMeta
-	for m := range ch {
-		metas = append(metas, m)
-	}
+	metas := scan(t, src)
 	if len(metas) != 2 {
 		t.Errorf("got %d metas, want 2", len(metas))
 	}
@@ -38,14 +40,7 @@ func TestFileAdapterScanRecursive(t *testing.T) {
 	os.WriteFile(filepath.Join(sub, "child.md"), []byte("child"), 0644)
 
 	src := file.New(dir, true, []string{"md"}, file.Options{})
-	ch, err := src.Scan(context.Background())
-	if err != nil {
-		t.Fatalf("Scan: %v", err)
-	}
-	var count int
-	for range ch {
-		count++
-	}
+	count := len(scan(t, src))
 	if count != 2 {
 		t.Errorf("got %d metas, want 2", count)
 	}
@@ -57,8 +52,7 @@ func TestFileAdapterScanMetaFields(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "test.md"), content, 0644)
 
 	src := file.New(dir, false, []string{"md"}, file.Options{})
-	ch, _ := src.Scan(context.Background())
-	meta := <-ch
+	meta := scan(t, src)[0]
 
 	if meta.SourceType != "file" {
 		t.Errorf("source_type = %q, want %q", meta.SourceType, "file")
@@ -78,8 +72,7 @@ func TestFileAdapterLoadReturnsContent(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "test.md"), content, 0644)
 
 	src := file.New(dir, false, []string{"md"}, file.Options{})
-	ch, _ := src.Scan(context.Background())
-	meta := <-ch
+	meta := scan(t, src)[0]
 
 	doc, err := src.Load(context.Background(), meta)
 	if err != nil {
@@ -98,8 +91,7 @@ func TestFileAdapterLoadHashMatchesScan(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "test.md"), []byte("hello"), 0644)
 
 	src := file.New(dir, false, []string{"md"}, file.Options{})
-	ch, _ := src.Scan(context.Background())
-	meta := <-ch
+	meta := scan(t, src)[0]
 
 	doc, err := src.Load(context.Background(), meta)
 	if err != nil {

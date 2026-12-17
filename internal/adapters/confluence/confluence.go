@@ -8,22 +8,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/user/kb/internal/config"
 	"github.com/user/kb/internal/adapters"
+	"github.com/user/kb/internal/config"
 	"github.com/user/kb/internal/store"
 )
-
-var htmlTagRe = regexp.MustCompile(`<[^>]+>`)
-
-func stripHTML(s string) string {
-	s = htmlTagRe.ReplaceAllString(s, " ")
-	s = strings.Join(strings.Fields(s), " ")
-	return s
-}
 
 type confluenceSource struct {
 	cfg    config.ConfluenceConfig
@@ -57,6 +49,13 @@ func (c *confluenceSource) ScopePrefix() string {
 	return fmt.Sprintf("confluence://%s/", c.space)
 }
 
+func (c *confluenceSource) Includes(id string) bool {
+	if c.pageID != "" {
+		return id == c.ScopePrefix()
+	}
+	return strings.HasPrefix(id, c.ScopePrefix())
+}
+
 func (c *confluenceSource) doRequest(ctx context.Context, url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -68,7 +67,35 @@ func (c *confluenceSource) doRequest(ctx context.Context, url string) (*http.Res
 		req.SetBasicAuth(c.cfg.Username, c.cfg.APIToken)
 	}
 	req.Header.Set("Accept", "application/json")
-	return c.client.Do(req)
+	for attempt := 0; ; attempt++ {
+		resp, err := c.client.Do(req.Clone(ctx))
+		if err != nil {
+			return nil, err
+		}
+		if attempt >= 2 || resp.StatusCode != 429 && resp.StatusCode < 500 {
+			return resp, nil
+		}
+		delay := (250 * time.Millisecond) << attempt
+		if value := resp.Header.Get("Retry-After"); value != "" {
+			if seconds, err := strconv.Atoi(value); err == nil {
+				if seconds > 30 {
+					return resp, nil
+				}
+				delay = time.Duration(seconds) * time.Second
+			} else if when, err := http.ParseTime(value); err == nil {
+				delay = time.Until(when)
+				if delay > 30*time.Second {
+					return resp, nil
+				}
+			}
+		}
+		resp.Body.Close()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
 }
 
 // pageMeta is used for Scan — no body, just identity and version info.
@@ -77,6 +104,7 @@ type pageMeta struct {
 	ID      string `json:"id"`
 	Title   string `json:"title"`
 	Version struct {
+		Number    int    `json:"number"`
 		CreatedAt string `json:"createdAt"` // v2
 		When      string `json:"when"`      // v1
 	} `json:"version"`
@@ -105,7 +133,7 @@ type pageBody struct {
 	pageMeta
 	Body struct {
 		Storage struct {
-			Value string `json:"value"`
+			Value *string `json:"value"`
 		} `json:"storage"`
 	} `json:"body"`
 }
@@ -149,76 +177,83 @@ func (c *confluenceSource) pageWebURL(webuiFragment string) string {
 // Scan fetches page metadata (no body) and streams DocumentMeta.
 // ContentHash is computed from pageID + ":" + version timestamp —
 // deterministic and changes only when the page is actually updated.
-func (c *confluenceSource) Scan(ctx context.Context) (<-chan adapters.DocumentMeta, error) {
+func (c *confluenceSource) Scan(ctx context.Context, visit func(adapters.DocumentMeta)) error {
 	log := slog.Default()
-	ch := make(chan adapters.DocumentMeta)
-	go func() {
-		defer close(ch)
-		url := c.scanURL()
-		for url != "" {
-			resp, err := c.doRequest(ctx, url)
-			if err != nil {
-				log.Warn("confluence HTTP request failed", "url", url, "error", err)
-				return
-			}
-			if resp.StatusCode >= 400 {
-				log.Warn("confluence HTTP error", "url", url, "status", resp.StatusCode)
-				resp.Body.Close()
-				return
-			}
-			body, readErr := io.ReadAll(resp.Body)
+	url := c.scanURL()
+	visited := map[string]bool{}
+	for url != "" {
+		if visited[url] {
+			return fmt.Errorf("cyclic Confluence pagination")
+		}
+		visited[url] = true
+		resp, err := c.doRequest(ctx, url)
+		if err != nil {
+			return fmt.Errorf("list Confluence pages: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
 			resp.Body.Close()
-			if readErr != nil {
-				log.Warn("confluence: failed to read response body", "url", url, "error", readErr)
-				return
-			}
+			return fmt.Errorf("list Confluence pages: HTTP %d", resp.StatusCode)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
+		resp.Body.Close()
+		if len(body) > 16<<20 {
+			return fmt.Errorf("listing exceeds 16 MiB")
+		}
+		if readErr != nil {
+			return fmt.Errorf("read Confluence listing: %w", readErr)
+		}
 
-			var pr pagesMetaResponse
-			if c.pageID != "" {
-				var single pageMeta
-				if err := json.Unmarshal(body, &single); err != nil {
-					log.Warn("failed to parse single page meta", "page_id", c.pageID, "error", err)
-					return
-				}
-				pr.Results = []pageMeta{single}
-			} else {
-				if err := json.Unmarshal(body, &pr); err != nil {
-					log.Warn("failed to parse pages meta response", "url", url, "error", err)
-					return
-				}
+		var pr pagesMetaResponse
+		if c.pageID != "" {
+			var single pageMeta
+			if err := json.Unmarshal(body, &single); err != nil {
+				return fmt.Errorf("decode page %s: %w", c.pageID, err)
 			}
-
-			for _, page := range pr.Results {
-				ts := page.versionTS()
-				log.Debug("scanned confluence page", "id", page.ID, "title", page.Title)
-				meta := adapters.DocumentMeta{
-					ID:          fmt.Sprintf("confluence://%s/%s", c.space, page.ID),
-					Title:       page.Title,
-					ContentHash: store.ContentHash(page.ID + ":" + ts),
-					SourceType:  "confluence",
-					Metadata: map[string]string{
-						"url":        c.pageWebURL(page.Links.WebUI),
-						"space":      c.space,
-						"page_id":    page.ID,
-						"updated_at": ts,
-					},
-					IngestedAt: time.Now().UTC(),
-				}
-				select {
-				case ch <- meta:
-				case <-ctx.Done():
-					return
-				}
+			if single.ID != c.pageID {
+				return fmt.Errorf("expected page %s, got %q", c.pageID, single.ID)
 			}
-
-			if pr.Links.Next != "" && c.pageID == "" {
-				url = c.cfg.BaseURL + pr.Links.Next
-			} else {
-				url = ""
+			pr.Results = []pageMeta{single}
+		} else {
+			if err := json.Unmarshal(body, &pr); err != nil {
+				return fmt.Errorf("decode Confluence listing: %w", err)
+			}
+			if pr.Results == nil {
+				return fmt.Errorf("Confluence listing missing results")
 			}
 		}
-	}()
-	return ch, nil
+
+		for _, page := range pr.Results {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if page.ID == "" {
+				return fmt.Errorf("Confluence listing missing page ID")
+			}
+			ts := page.versionTS()
+			log.Debug("scanned confluence page", "id", page.ID, "title", page.Title)
+			meta := adapters.DocumentMeta{
+				ID:          fmt.Sprintf("confluence://%s/%s", c.space, page.ID),
+				Title:       page.Title,
+				ContentHash: store.ContentHash(fmt.Sprintf("%s:%s:%d:%s", page.ID, ts, page.Version.Number, page.Title)),
+				SourceType:  "confluence",
+				Metadata: map[string]string{
+					"url":        c.pageWebURL(page.Links.WebUI),
+					"space":      c.space,
+					"page_id":    page.ID,
+					"updated_at": ts,
+				},
+				IngestedAt: time.Now().UTC(),
+			}
+			visit(meta)
+		}
+
+		if pr.Links.Next != "" && c.pageID == "" {
+			url = c.cfg.BaseURL + pr.Links.Next
+		} else {
+			url = ""
+		}
+	}
+	return ctx.Err()
 }
 
 // Load fetches the full page body and returns a Document with stripped HTML content.
@@ -243,8 +278,11 @@ func (c *confluenceSource) Load(ctx context.Context, meta adapters.DocumentMeta)
 		resp.Body.Close()
 		return adapters.Document{}, fmt.Errorf("fetch page %s: HTTP %d", pageID, resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20+1))
 	resp.Body.Close()
+	if len(body) > 16<<20 {
+		return adapters.Document{}, fmt.Errorf("page response exceeds 16 MiB")
+	}
 	if err != nil {
 		return adapters.Document{}, fmt.Errorf("read body for page %s: %w", pageID, err)
 	}
@@ -254,7 +292,13 @@ func (c *confluenceSource) Load(ctx context.Context, meta adapters.DocumentMeta)
 		return adapters.Document{}, fmt.Errorf("parse page %s: %w", pageID, err)
 	}
 
-	content := stripHTML(page.Body.Storage.Value)
+	if page.Body.Storage.Value == nil || page.ID != "" && page.ID != pageID {
+		return adapters.Document{}, fmt.Errorf("incomplete body for page %s", pageID)
+	}
+	content := stripHTML(*page.Body.Storage.Value)
+	if content == "" && strings.TrimSpace(*page.Body.Storage.Value) != "" {
+		return adapters.Document{}, fmt.Errorf("no extractable content on page %s", pageID)
+	}
 	log.Debug("loaded confluence page", "id", meta.ID, "content_len", len(content))
 
 	return adapters.Document{

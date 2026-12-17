@@ -7,19 +7,21 @@ import (
 	"log/slog"
 
 	mcp "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/user/kb/internal/embedder"
+	"github.com/user/kb/internal/adapters"
+	"github.com/user/kb/internal/chunker"
+	"github.com/user/kb/internal/search"
 	"github.com/user/kb/internal/store"
 )
 
 // Server is the MCP server wrapping the knowledge base.
 type Server struct {
-	store    store.Store
-	embedder embedder.Embedder
+	store  store.Store
+	search *search.Service
 }
 
 // New creates a new MCP Server.
-func New(st store.Store, emb embedder.Embedder) *Server {
-	return &Server{store: st, embedder: emb}
+func New(st store.Store, service *search.Service) *Server {
+	return &Server{store: st, search: service}
 }
 
 // Run starts the MCP server on stdio and blocks until ctx is cancelled.
@@ -32,14 +34,17 @@ func (s *Server) Run(ctx context.Context) error {
 	// Tool: search_knowledge_base
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search_knowledge_base",
-		Description: "Search the private knowledge base using semantic similarity.",
+		Description: "Hybrid lexical and semantic search. Includes section, source and page citations. Degraded means keyword-only fallback. max_tokens limits excerpt tokens.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
 				"query":     {"type": "string", "description": "Search query"},
+				"mode":{"type":"string","enum":["hybrid","keyword","vector"]},
+				"context":{"type":"integer","minimum":0,"maximum":3},
+				"max_tokens":{"type":"integer","minimum":64,"maximum":32000},
 				"limit":     {"type": "integer", "description": "Max results (default 10)", "default": 10},
 				"min_score": {"type": "number", "description": "Minimum similarity score 0-1 (default 0)"},
-				"source":    {"type": "string", "description": "Filter by source: file|confluence"}
+				"source":    {"type": "string", "description": "file, confluence or ID prefix such as file:///docs/ or confluence://ENG/"}
 			},
 			"required": ["query"]
 		}`),
@@ -48,21 +53,22 @@ func (s *Server) Run(ctx context.Context) error {
 			args.Limit = 10
 		}
 		log.Debug("tool called: search_knowledge_base", "query", args.Query, "limit", args.Limit)
-		vecs, err := s.embedder.Embed(ctx, []string{args.Query})
-		if err != nil {
-			log.Warn("embed failed in search_knowledge_base", "error", err)
-			return &mcp.CallToolResult{
-				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("embed error: %v", err)}},
-				IsError: true,
-			}, nil, nil
-		}
-		results, err := s.store.Search(ctx, vecs[0], args.Limit, args.MinScore, args.Source)
+		results, err := s.search.Query(ctx, args.Query, search.Options{Mode: args.Mode, Context: args.Context, Limit: args.Limit, MinScore: args.MinScore, Source: args.Source})
 		if err != nil {
 			log.Warn("store search failed", "error", err)
 			return &mcp.CallToolResult{
 				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("search error: %v", err)}},
 				IsError: true,
 			}, nil, nil
+		}
+		budget := args.MaxTokens
+		if budget == 0 {
+			budget = 4096
+		}
+		for i := range results.Hits {
+			c := &results.Hits[i].Chunk
+			c.Content = chunker.Truncate(c.Content, budget/(len(results.Hits)-i))
+			budget -= chunker.Count(c.Content)
 		}
 		b, err := json.Marshal(results)
 		if err != nil {
@@ -72,7 +78,7 @@ func (s *Server) Run(ctx context.Context) error {
 				IsError: true,
 			}, nil, nil
 		}
-		log.Debug("search_knowledge_base returned results", "count", len(results))
+		log.Debug("search_knowledge_base returned results", "count", len(results.Hits))
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: string(b)}},
 		}, nil, nil
@@ -106,14 +112,35 @@ func (s *Server) Run(ctx context.Context) error {
 		}, nil, nil
 	})
 
+	mcp.AddTool(srv, &mcp.Tool{Name: "get_section", Description: "Read a matching section or page. Use chunk_index and DocumentID from search. Returns up to 12 chunks starting at that position."}, func(ctx context.Context, _ *mcp.CallToolRequest, a sectionArgs) (*mcp.CallToolResult, any, error) {
+		if a.Index < 0 {
+			return nil, nil, fmt.Errorf("negative index")
+		}
+		cs, err := s.store.Neighbors(ctx, a.ID, a.Index, a.Index+11)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(cs) == 0 {
+			return nil, nil, fmt.Errorf("section not found")
+		}
+		for i, c := range cs {
+			if c.Section != cs[0].Section || c.Page != cs[0].Page {
+				cs = cs[:i]
+				break
+			}
+		}
+		b, err := json.Marshal(cs)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, err
+	})
 	// Tool: get_document
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_document",
-		Description: "Retrieve the full content and metadata of a document by its ID.",
+		Description: "Read document metadata and up to eight chunks. Continue at next_chunk when present.",
 		InputSchema: json.RawMessage(`{
 			"type": "object",
 			"properties": {
-				"document_id": {"type": "string", "description": "Document ID (source URI)"}
+				"document_id": {"type": "string", "description": "Document ID (source URI)"},
+				"start_chunk":{"type":"integer","minimum":0,"maximum":2147483638}
 			},
 			"required": ["document_id"]
 		}`),
@@ -133,7 +160,7 @@ func (s *Server) Run(ctx context.Context) error {
 				IsError: true,
 			}, nil, nil
 		}
-		chunks, err := s.store.GetChunks(ctx, args.DocumentID)
+		chunks, err := s.store.Neighbors(ctx, args.DocumentID, args.Start, args.Start+8)
 		if err != nil {
 			log.Warn("store GetChunks failed", "document_id", args.DocumentID, "error", err)
 			return &mcp.CallToolResult{
@@ -141,8 +168,16 @@ func (s *Server) Run(ctx context.Context) error {
 				IsError: true,
 			}, nil, nil
 		}
+		next := 0
+		if len(chunks) > 0 && chunks[len(chunks)-1].ChunkIndex == args.Start+8 {
+			next = args.Start + 8
+			chunks = chunks[:len(chunks)-1]
+		}
 		doc.Content = reconstructContent(chunks)
-		b, err := json.Marshal(doc)
+		b, err := json.Marshal(struct {
+			*adapters.Document
+			Next int `json:"next_chunk,omitempty"`
+		}{doc, next})
 		if err != nil {
 			log.Error("json.Marshal failed for document", "document_id", args.DocumentID, "error", err)
 			return &mcp.CallToolResult{
@@ -166,6 +201,7 @@ func (s *Server) Run(ctx context.Context) error {
 			"type": "object",
 			"properties": {
 				"source_type": {"type": "string", "description": "Filter by source type: file|confluence"},
+				"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200},
 				"source":      {"type": "string", "description": "Space key (e.g. PublicCloud) or folder path (e.g. /docs)"}
 			}
 		}`),
@@ -174,7 +210,10 @@ func (s *Server) Run(ctx context.Context) error {
 
 		prefix := buildDocPrefix(args.SourceType, args.Source)
 
-		docs, err := s.store.ListDocuments(ctx, prefix)
+		if args.Limit == 0 {
+			args.Limit = 50
+		}
+		docs, err := s.store.DocumentPage(ctx, prefix, args.Limit, args.Offset)
 		if err != nil {
 			log.Warn("store ListDocuments failed", "error", err)
 			return &mcp.CallToolResult{
@@ -205,17 +244,27 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 type searchArgs struct {
-	Query    string  `json:"query"`
-	Limit    int     `json:"limit"`
-	MinScore float64 `json:"min_score"`
-	Source   string  `json:"source"`
+	Mode      string  `json:"mode,omitempty"`
+	Context   int     `json:"context,omitempty"`
+	MaxTokens int     `json:"max_tokens,omitempty"`
+	Query     string  `json:"query"`
+	Limit     int     `json:"limit"`
+	MinScore  float64 `json:"min_score"`
+	Source    string  `json:"source"`
 }
 
+type sectionArgs struct {
+	ID    string `json:"document_id"`
+	Index int    `json:"chunk_index"`
+}
 type getDocArgs struct {
+	Start      int    `json:"start_chunk,omitempty"`
 	DocumentID string `json:"document_id"`
 }
 
 type listDocsArgs struct {
+	Limit      int    `json:"limit,omitempty"`
+	Offset     int    `json:"offset,omitempty"`
 	SourceType string `json:"source_type"`
 	Source     string `json:"source"`
 }

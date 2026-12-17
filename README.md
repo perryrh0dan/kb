@@ -1,22 +1,21 @@
 # kb — Private Knowledge Base CLI & MCP Server
 
-`kb` is a single Go binary that ingests documents from local files and Confluence, stores them as vector embeddings in a local SQLite database, and exposes search via CLI or as an MCP server for use with OpenCode and other AI tools.
+`kb` indexes local documents and Confluence into SQLite. CLI and MCP use the same hybrid keyword and vector retrieval service. No GPU or database server is required. Embedding and optional Vision/reranking calls use your configured providers.
 
 ## Features
 
-- Ingest Markdown, plain text, and PDF files recursively from local directories
+- Ingest Markdown, plain text, and PDF files; opt in to DOCX, PPTX and XLSX text with `--ext`
 - Ingest pages from Confluence Cloud (API token) or Confluence Data Center (PAT)
-- Semantic search powered by OpenAI `text-embedding-3-large`
+- SQLite FTS5 BM25 and cosine search with reciprocal rank fusion; offline keyword mode
 - Incremental sync with hash-based change detection and pruning of deleted documents
-- MCP stdio server with `search_knowledge_base`, `list_sources`, and `get_document` tools
-- Single binary, no external services required (SQLite with sqlite-vec `vec0` KNN search)
+- Local MCP stdio server with document, section and page citations
+- [Operation, migration, evaluation and resource limits](docs/local-kb.md)
 
 ## Installation
 
 ### Prerequisites
 
-- Go 1.21+
-- CGO enabled (required for SQLite)
+- Go 1.26.4+, CGO, C compiler and SQLite headers (`libsqlite3-dev` on Debian)
 - An OpenAI API key
 
 ### Build from source
@@ -24,7 +23,7 @@
 ```bash
 git clone https://github.com/user/kb
 cd kb
-CGO_ENABLED=1 go build -o kb .
+CGO_ENABLED=1 go build -tags sqlite_fts5 -o kb .
 # Optionally move to PATH
 mv kb /usr/local/bin/kb
 ```
@@ -41,8 +40,7 @@ This creates `~/.kb/config.yaml` with default settings. Edit it to add your Open
 
 ### Benchmark search
 
-Measure local vector-search latency without changing the database. Query embedding is
-performed once and reported separately from the repeated local search timing:
+Measure first-query and warm retrieval latency. The benchmark disables remote reranking:
 
 ```bash
 kb benchmark "Self Service Prozess" --iterations 20 --limit 10
@@ -52,7 +50,7 @@ kb benchmark "Self Service Prozess" --iterations 20 --limit 10
 ### 2. Ingest local files
 
 ```bash
-kb ingest file ./docs/
+kb ingest file ./docs/ --recursive
 ```
 
 Ingests all `.md`, `.txt`, and `.pdf` files recursively. Subsequent runs only process changed or new files.
@@ -79,22 +77,24 @@ To use `kb` as an MCP server with OpenCode, add the following to your `opencode.
 
 ```json
 {
-  "mcpServers": {
+  "mcp": {
     "kb": {
-      "command": "/path/to/kb",
-      "args": ["serve"]
+      "type": "local",
+      "command": ["/path/to/kb", "serve"]
     }
   }
 }
 ```
 
-Replace `/path/to/kb` with the absolute path to the `kb` binary. OpenCode will start the MCP server automatically and expose three tools:
+Replace `/path/to/kb` with the absolute path to the `kb` binary. The server exposes five tools:
 
 | Tool | Description |
 |---|---|
-| `search_knowledge_base` | Semantic search over all ingested documents |
+| `search_knowledge_base` | Hybrid search with an excerpt token budget |
 | `list_sources` | List all registered ingest sources |
-| `get_document` | Retrieve a specific document by ID |
+| `get_document` | Read by ID; pass `next_chunk` as `start_chunk` to continue |
+| `get_section` | Read a section from a hit's document ID and chunk index |
+| `list_documents` | Browse by source with limit and offset |
 
 ## Environment Variables
 
@@ -102,7 +102,8 @@ Replace `/path/to/kb` with the absolute path to the `kb` binary. OpenCode will s
 |---|---|---|
 | `KB_OPENAI_API_KEY` | OpenAI API key for generating embeddings | — |
 | `KB_DB_PATH` | Path to the SQLite database file | `~/.kb/kb.db` |
-| `KB_CONFLUENCE_API_TOKEN` | Confluence Cloud API token (email:token format) | — |
+| `KB_CONFIG_PATH` | YAML config location | `~/.kb/config.yaml` |
+| `KB_CONFLUENCE_API_TOKEN` | Confluence Cloud API token (set username separately) | — |
 | `KB_CONFLUENCE_PAT` | Confluence Data Center personal access token | — |
 | `KB_OAUTH_OPENAI_ENDPOINT` | oauth_openai gateway URL | — |
 | `KB_OAUTH_OPENAI_TOKEN_URL` | OAuth2 token endpoint URL | — |
@@ -120,13 +121,13 @@ Environment variables override values set in the config file.
 
 ```bash
 # Set credentials
-export KB_CONFLUENCE_API_TOKEN="user@example.com:ATATT..."
+export KB_CONFLUENCE_API_TOKEN="ATATT..."
 
 # Ingest a space
-kb ingest confluence --space ENG --url https://yourorg.atlassian.net
+kb ingest confluence --space 1234
 
-# Ingest a specific page and its children
-kb ingest confluence --space ENG --url https://yourorg.atlassian.net --page 12345
+# Ingest a single page
+kb ingest confluence --space 1234 --page 12345
 ```
 
 ### Confluence Data Center (PAT)
@@ -136,22 +137,25 @@ kb ingest confluence --space ENG --url https://yourorg.atlassian.net --page 1234
 export KB_CONFLUENCE_PAT="your-personal-access-token"
 
 # Ingest a space
-kb ingest confluence --space ENG --url https://confluence.yourcompany.com
+kb ingest confluence --space ENG
 ```
 
-The adapter automatically detects Cloud vs. Data Center based on the URL and the auth token provided.
+Configure `confluence.base_url` and, for Cloud, `confluence.username` in YAML. Use the space ID with `api_version: v2` (default), or the space key with `api_version: v1` for Data Center.
 
 ## Search Options
 
 ```bash
-kb search "kubernetes deployment" --limit 10 --min-score 0.7 --source ./docs/
+kb search "kubernetes deployment" --limit 10 --source file --context 1
 ```
 
 | Flag | Description | Default |
 |---|---|---|
-| `--limit` | Maximum number of results to return | `5` |
+| `--limit` | Maximum number of results to return | `10` |
 | `--min-score` | Minimum similarity score (0.0–1.0) | `0.0` |
-| `--source` | Filter results to a specific source path | — |
+| `--source` | `file`, `confluence`, or a literal ID prefix such as `file:///docs/` or `confluence://ENG/` | — |
+| `--mode` | `hybrid`, `keyword` or `vector` | `hybrid` |
+| `--context` | Adjacent chunks on each side (0–3) | `0` |
+| `--json` | Structured results | false |
 
 ## Ingest Options
 
@@ -162,6 +166,7 @@ kb ingest file ./docs/ --ext .md --force
 | Flag | Description |
 |---|---|
 | `--ext` | Only ingest files with this extension (e.g. `.md`) |
+| `--recursive` | Include subdirectories |
 | `--force` | Force re-index of all documents, even unchanged ones |
 
 ## Running Tests
@@ -169,7 +174,7 @@ kb ingest file ./docs/ --ext .md --force
 ### Unit tests
 
 ```bash
-CGO_ENABLED=1 go test ./...
+CGO_ENABLED=1 go test -tags sqlite_fts5 -race ./...
 ```
 
 ### Integration tests (requires `KB_OPENAI_API_KEY`)
@@ -184,8 +189,12 @@ CGO_ENABLED=1 go test -tags integration ./...
 `kb config init` creates a YAML config at `~/.kb/config.yaml`:
 
 ```yaml
-db_path: ~/.kb/kb.db
-openai_api_key: ""   # or set KB_OPENAI_API_KEY
+db:
+  path: ~/.kb/kb.db
+workers: 2
+embedder:
+  provider: openai
+  model: text-embedding-3-large
 sources: []
 ```
 

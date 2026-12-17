@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,12 +62,14 @@ type ConfluenceConfig struct {
 }
 
 type DBConfig struct {
-	Path string `mapstructure:"path" yaml:"path"`
+	BinaryCandidates bool   `mapstructure:"binary_candidates" yaml:"binary_candidates,omitempty"`
+	Path             string `mapstructure:"path" yaml:"path"`
 }
 
 type EmbedderConfig struct {
-	Provider string `mapstructure:"provider" yaml:"provider"`
-	Model    string `mapstructure:"model"    yaml:"model"`
+	Dimensions int    `mapstructure:"dimensions" yaml:"dimensions,omitempty"`
+	Provider   string `mapstructure:"provider" yaml:"provider"`
+	Model      string `mapstructure:"model"    yaml:"model"`
 }
 
 type ChunkerConfig struct {
@@ -91,6 +94,8 @@ type SourceConfig struct {
 }
 
 type Config struct {
+	Workers    int              `mapstructure:"workers" yaml:"workers,omitempty"`
+	Rerank     RerankConfig     `mapstructure:"rerank" yaml:"rerank,omitempty"`
 	Providers  ProvidersConfig  `mapstructure:"providers"   yaml:"providers"`
 	Confluence ConfluenceConfig `mapstructure:"confluence"  yaml:"confluence"`
 	DB         DBConfig         `mapstructure:"db"          yaml:"db"`
@@ -98,6 +103,11 @@ type Config struct {
 	Chunker    ChunkerConfig    `mapstructure:"chunker"     yaml:"chunker"`
 	Vision     VisionConfig     `mapstructure:"vision"      yaml:"vision"`
 	Sources    []SourceConfig   `mapstructure:"sources"     yaml:"sources"`
+}
+
+type RerankConfig struct {
+	URL   string `mapstructure:"url" yaml:"url"`
+	Model string `mapstructure:"model" yaml:"model"`
 }
 
 // Path returns the active configuration path. KB_CONFIG_PATH overrides the
@@ -111,6 +121,7 @@ func Path() string {
 
 func newViper() *viper.Viper {
 	v := viper.New()
+	v.SetDefault("workers", 2)
 	v.SetDefault("embedder.provider", "openai")
 	v.SetDefault("embedder.model", "text-embedding-3-large")
 	v.SetDefault("chunker.chunk_size", 512)
@@ -194,6 +205,21 @@ func LoadFrom(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.DB.Path = expandHome(cfg.DB.Path)
+	if cfg.Embedder.Model == "" {
+		cfg.Embedder.Model = "text-embedding-3-large"
+	}
+	if cfg.Workers < 1 || cfg.Workers > 32 || cfg.Embedder.Dimensions < 0 || cfg.Embedder.Dimensions > 8192 || cfg.DB.Path == "" {
+		return nil, fmt.Errorf("check db.path, embedder.model, dimensions (0-8192) and workers (1-32)")
+	}
+	if cfg.Chunker.ChunkSize < 8 || cfg.Chunker.ChunkSize > 2048 || cfg.Chunker.ChunkOverlap < 0 || cfg.Chunker.ChunkOverlap >= cfg.Chunker.ChunkSize {
+		return nil, fmt.Errorf("chunk_size must be 8-2048 and overlap between 0 and chunk_size-1")
+	}
+	if cfg.Vision.Enabled && (cfg.Vision.DPI < 36 || cfg.Vision.DPI > 300) {
+		return nil, fmt.Errorf("vision.dpi must be 36-300")
+	}
+	for i := range cfg.Sources {
+		cfg.Sources[i].Path = expandHome(cfg.Sources[i].Path)
+	}
 	return &cfg, nil
 }
 
@@ -237,10 +263,16 @@ confluence:
 
 db:
   path: ~/.kb/kb.db  # or set KB_DB_PATH env var
+  binary_candidates: false # opt-in approximate shortlist, then exact cosine
+
+workers: 2
 
 embedder:
   provider: openai   # "openai" | "azure" | "oauth_openai"
   model: text-embedding-3-large
+  # dimensions: 1024 # only for a new index and supported providers
+
+# rerank: {url: https://example.com/v2/rerank, model: my-model}
 
 chunker:
   chunk_size: 512
@@ -268,5 +300,62 @@ func Save(cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0600)
+	return writeAtomic(path, b)
+}
+
+// SaveSources changes only the on-disk source list, never persisting env overrides.
+func SaveSources(sources []SourceConfig) error {
+	path := Path()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var root yaml.Node
+	if len(raw) > 0 {
+		if err := yaml.Unmarshal(raw, &root); err != nil {
+			return err
+		}
+	}
+	if len(root.Content) == 0 {
+		root.Content = []*yaml.Node{{Kind: yaml.MappingNode}}
+	}
+	m := root.Content[0]
+	if m.Kind != yaml.MappingNode {
+		return fmt.Errorf("expected YAML mapping")
+	}
+	var value yaml.Node
+	if err := value.Encode(sources); err != nil {
+		return err
+	}
+	for i := 0; i < len(m.Content); i += 2 {
+		if m.Content[i].Value == "sources" {
+			m.Content = append(m.Content[:i], m.Content[i+2:]...)
+			break
+		}
+	}
+	m.Content = append(m.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "sources"}, &value)
+	b, err := yaml.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(path, b)
+}
+func writeAtomic(path string, b []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".kb-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }

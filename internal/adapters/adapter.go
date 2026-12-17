@@ -5,13 +5,15 @@ import (
 	"time"
 )
 
+const MaxTextBytes = 4 << 20
+
 // DocumentMeta contains everything that can be determined cheaply —
 // without fetching document body or running Vision analysis.
 // ContentHash is always computed from source bytes (file: raw file bytes;
 // confluence: pageID + ":" + version.createdAt) so it is deterministic
 // and does not require full content extraction.
 type DocumentMeta struct {
-	ID          string            // Source URI e.g. "file:///abs/path/doc.md"
+	ID          string // Source URI e.g. "file:///abs/path/doc.md"
 	Title       string
 	ContentHash string            // SHA256 hex — deterministic, computed without body
 	SourceType  string            // "file" | "confluence"
@@ -30,8 +32,8 @@ type Document struct {
 type Source interface {
 	// Scan streams DocumentMeta for all documents in this source.
 	// This must be cheap: no body fetching, no Vision API calls.
-	// The channel is closed when all metadata has been sent or ctx is cancelled.
-	Scan(ctx context.Context) (<-chan DocumentMeta, error)
+	// Call visit synchronously. Only a complete listing may return nil.
+	Scan(ctx context.Context, visit func(DocumentMeta)) error
 
 	// Load fetches the full content for a document identified by meta.
 	// This may be expensive (Vision API, HTTP body fetch).
@@ -41,4 +43,7 @@ type Source interface {
 	// ScopePrefix returns the document ID prefix for pruning.
 	// Only documents whose IDs start with this prefix are considered for pruning.
 	ScopePrefix() string
+
+	// Includes checks whether a stored ID belongs to this scan's selection.
+	Includes(id string) bool
 }

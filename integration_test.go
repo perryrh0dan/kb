@@ -13,7 +13,7 @@ import (
 func buildBinary(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "kb")
-	cmd := exec.Command("go", "build", "-o", bin, ".")
+	cmd := exec.Command("go", "build", "-tags", "sqlite_fts5", "-o", bin, ".")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -34,6 +34,7 @@ func TestIngestAndSearch(t *testing.T) {
 	os.WriteFile(doc, []byte("# Kubernetes\n\nKubernetes is a container orchestration platform."), 0644)
 
 	dbPath := filepath.Join(t.TempDir(), "test.db")
+	t.Setenv("KB_CONFIG_PATH", filepath.Join(t.TempDir(), "config.yaml"))
 
 	// Ingest
 	cmd := exec.Command(bin, "ingest", "file", dir)

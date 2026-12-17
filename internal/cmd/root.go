@@ -1,10 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	"github.com/user/kb/internal/config"
@@ -38,7 +41,10 @@ func init() {
 
 // Execute is the entry point called from main.
 func Execute() error {
-	return rootCmd.Execute()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rootCmd.SilenceUsage = true
+	return rootCmd.ExecuteContext(ctx)
 }
 
 func initConfig() {

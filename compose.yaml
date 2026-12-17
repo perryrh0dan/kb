@@ -1,0 +1,22 @@
+services:
+  kb:
+    build: .
+    image: kb:local
+    user: "${KB_UID:-10001}:${KB_GID:-10001}"
+    environment:
+      HOME: /tmp
+      GOMEMLIMIT: 2GiB
+      KB_OPENAI_API_KEY: ${KB_OPENAI_API_KEY:-}
+      KB_CONFLUENCE_PAT: ${KB_CONFLUENCE_PAT:-}
+      KB_CONFLUENCE_API_TOKEN: ${KB_CONFLUENCE_API_TOKEN:-}
+      KB_RERANK_API_KEY: ${KB_RERANK_API_KEY:-}
+    volumes:
+      - kb-data:/data
+      - kb-config:/config
+      - ${KB_DOCUMENTS:-./docs}:/documents:ro
+    cpus: 4
+    mem_limit: 4g
+    stdin_open: true
+volumes:
+  kb-data:
+  kb-config:

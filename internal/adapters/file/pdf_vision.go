@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gen2brain/go-fitz"
 	oai "github.com/sashabaranov/go-openai"
@@ -66,7 +67,13 @@ func renderPageAsPNG(doc *fitz.Document, pageNum int, dpi float64) ([]byte, erro
 
 // describeVisuals sends a single rendered page image to the Vision model and returns
 // a plain-text description of the visual content on that page.
-func describeVisuals(ctx context.Context, client *oai.Client, model string, pageImage []byte) (string, error) {
+func describeVisuals(ctx context.Context, client *oai.Client, model string, pageImage []byte, ocr ...bool) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	prompt := visionPrompt
+	if len(ocr) > 0 && ocr[0] {
+		prompt = "Transcribe this scanned page verbatim in its original language. Preserve headings, tables, identifiers and line breaks. Mark illegible text. Do not invent text."
+	}
 	if len(pageImage) == 0 {
 		return "", nil
 	}
@@ -77,7 +84,7 @@ func describeVisuals(ctx context.Context, client *oai.Client, model string, page
 	parts := []oai.ChatMessagePart{
 		{
 			Type: oai.ChatMessagePartTypeText,
-			Text: visionPrompt,
+			Text: prompt,
 		},
 		{
 			Type: oai.ChatMessagePartTypeImageURL,
@@ -103,6 +110,9 @@ func describeVisuals(ctx context.Context, client *oai.Client, model string, page
 	}
 	if len(resp.Choices) == 0 {
 		return "", fmt.Errorf("vision API returned no choices")
+	}
+	if resp.Choices[0].FinishReason == "length" || strings.TrimSpace(resp.Choices[0].Message.Content) == "" {
+		return "", fmt.Errorf("incomplete vision response")
 	}
 	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
 }

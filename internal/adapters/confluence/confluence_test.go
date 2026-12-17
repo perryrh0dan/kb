@@ -8,8 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/user/kb/internal/config"
+	"github.com/user/kb/internal/adapters"
 	"github.com/user/kb/internal/adapters/confluence"
+	"github.com/user/kb/internal/config"
 )
 
 func mockConfluenceServer() *httptest.Server {
@@ -47,25 +48,27 @@ func mockConfluenceServer() *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
+func scan(t *testing.T, src adapters.Source) []adapters.DocumentMeta {
+	t.Helper()
+	var metas []adapters.DocumentMeta
+	if err := src.Scan(context.Background(), func(m adapters.DocumentMeta) { metas = append(metas, m) }); err != nil {
+		t.Fatal(err)
+	}
+	return metas
+}
+
 func TestConfluenceScanFetchesPageMeta(t *testing.T) {
 	srv := mockConfluenceServer()
 	defer srv.Close()
 
 	cfg := config.ConfluenceConfig{BaseURL: srv.URL, Username: "u", APIToken: "t"}
 	src := confluence.New(cfg, "ENG", "")
-	ch, err := src.Scan(context.Background())
-	if err != nil {
-		t.Fatalf("Scan: %v", err)
-	}
-	var metas []string
-	for m := range ch {
-		metas = append(metas, m.ID)
-	}
+	metas := scan(t, src)
 	if len(metas) != 1 {
-		t.Errorf("got %d metas, want 1", len(metas))
+		t.Fatalf("got %d metas, want 1", len(metas))
 	}
-	if metas[0] != "confluence://ENG/12345" {
-		t.Errorf("ID = %q, want %q", metas[0], "confluence://ENG/12345")
+	if metas[0].ID != "confluence://ENG/12345" {
+		t.Errorf("ID = %q, want %q", metas[0].ID, "confluence://ENG/12345")
 	}
 }
 
@@ -76,11 +79,9 @@ func TestConfluenceScanHashDeterministic(t *testing.T) {
 	cfg := config.ConfluenceConfig{BaseURL: srv.URL, Username: "u", APIToken: "t"}
 	src := confluence.New(cfg, "ENG", "")
 
-	ch1, _ := src.Scan(context.Background())
-	meta1 := <-ch1
+	meta1 := scan(t, src)[0]
 
-	ch2, _ := src.Scan(context.Background())
-	meta2 := <-ch2
+	meta2 := scan(t, src)[0]
 
 	if meta1.ContentHash != meta2.ContentHash {
 		t.Errorf("hash not deterministic: %q != %q", meta1.ContentHash, meta2.ContentHash)
@@ -97,8 +98,7 @@ func TestConfluenceLoadReturnsContent(t *testing.T) {
 	cfg := config.ConfluenceConfig{BaseURL: srv.URL, Username: "u", APIToken: "t"}
 	src := confluence.New(cfg, "ENG", "")
 
-	ch, _ := src.Scan(context.Background())
-	meta := <-ch
+	meta := scan(t, src)[0]
 
 	doc, err := src.Load(context.Background(), meta)
 	if err != nil {
@@ -130,11 +130,7 @@ func TestConfluencePATAuth(t *testing.T) {
 
 	cfg := config.ConfluenceConfig{BaseURL: srv.URL, PAT: "my-pat-token"}
 	src := confluence.New(cfg, "ENG", "")
-	ch, err := src.Scan(context.Background())
-	if err != nil {
-		t.Fatalf("Scan: %v", err)
-	}
-	for range ch {}
+	scan(t, src)
 
 	if receivedAuth != "Bearer my-pat-token" {
 		t.Errorf("Authorization header = %q, want %q", receivedAuth, "Bearer my-pat-token")

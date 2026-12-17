@@ -10,7 +10,20 @@ import (
 )
 
 // TestLoadDefaults — check vision.provider default
+func TestRejectInvalidBudgets(t *testing.T) {
+	for _, raw := range []string{"workers: -1", "chunker: {chunk_size: 50, chunk_overlap: 50}", "embedder: {dimensions: -1}", "vision: {enabled: true, dpi: 999}"} {
+		p := filepath.Join(t.TempDir(), "kb.yaml")
+		if err := os.WriteFile(p, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.LoadFrom(p); err == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+}
+
 func TestLoadDefaults(t *testing.T) {
+	t.Setenv("KB_CONFIG_PATH", "")
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 	t.Setenv("KB_OPENAI_API_KEY", "")
@@ -36,6 +49,7 @@ func TestLoadDefaults(t *testing.T) {
 
 // TestEnvVarOverride — check new env var names
 func TestEnvVarOverride(t *testing.T) {
+	t.Setenv("KB_CONFIG_PATH", "")
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 	t.Setenv("KB_OPENAI_API_KEY", "sk-test-key")
@@ -82,6 +96,7 @@ chunker:
 }
 
 func TestOAuthOpenAIEnvVars(t *testing.T) {
+	t.Setenv("KB_CONFIG_PATH", "")
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 	t.Setenv("KB_OAUTH_OPENAI_ENDPOINT", "https://api.example.com")
@@ -150,6 +165,7 @@ func TestLoadAndSaveUseConfigPathEnvOverride(t *testing.T) {
 
 // TestSaveRoundTrip — update to use Providers
 func TestSaveRoundTrip(t *testing.T) {
+	t.Setenv("KB_CONFIG_PATH", "")
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 	cfg := &config.Config{}

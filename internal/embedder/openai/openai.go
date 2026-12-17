@@ -2,9 +2,12 @@ package openai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
+	"time"
 
 	oai "github.com/sashabaranov/go-openai"
 	"github.com/user/kb/internal/config"
@@ -13,18 +16,23 @@ import (
 const batchSize = 100
 
 type openAIEmbedder struct {
-	client *oai.Client
-	model  oai.EmbeddingModel
-	dims   int
+	client    *oai.Client
+	model     oai.EmbeddingModel
+	dims      int
+	requested int
 }
 
 // NewWithClient creates an embedder using an already-configured oai.Client.
 // This is the primary constructor used by the provider system.
 func NewWithClient(client *oai.Client, embedCfg config.EmbedderConfig) (*openAIEmbedder, error) {
+	dims := embedCfg.Dimensions
+	if dims == 0 {
+		dims = 3072
+	}
 	return &openAIEmbedder{
 		client: client,
 		model:  oai.EmbeddingModel(embedCfg.Model),
-		dims:   3072,
+		dims:   dims, requested: embedCfg.Dimensions,
 	}, nil
 }
 
@@ -34,11 +42,7 @@ func NewWithBaseURL(embedCfg config.EmbedderConfig, apiKey string, baseURL strin
 	if baseURL != "" {
 		cfg.BaseURL = baseURL
 	}
-	return &openAIEmbedder{
-		client: oai.NewClientWithConfig(cfg),
-		model:  oai.EmbeddingModel(embedCfg.Model),
-		dims:   3072,
-	}, nil
+	return NewWithClient(oai.NewClientWithConfig(cfg), embedCfg)
 }
 
 func (e *openAIEmbedder) Dimensions() int   { return e.dims }
@@ -73,17 +77,52 @@ func (e *openAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 			strs[j] = it.text
 		}
 		log.Debug("embedding batch", "batch_start", batchStart, "batch_end", batchEnd, "model", e.model)
-		resp, err := e.client.CreateEmbeddings(ctx, oai.EmbeddingRequest{
-			Input: strs,
-			Model: e.model,
+		resp, err := e.request(ctx, oai.EmbeddingRequest{
+			Dimensions: e.requested,
+			Input:      strs,
+			Model:      e.model,
 		})
 		if err != nil {
 			log.Warn("embedding batch failed", "batch_start", batchStart, "batch_end", batchEnd, "error", err)
 			return nil, fmt.Errorf("embed batch [%d:%d]: %w", batchStart, batchEnd, err)
 		}
-		for j, d := range resp.Data {
-			results[batch[j].orig] = d.Embedding
+		if len(resp.Data) != len(batch) {
+			return nil, fmt.Errorf("expected %d embeddings, received %d", len(batch), len(resp.Data))
+		}
+		for _, d := range resp.Data {
+			if d.Index < 0 || d.Index >= len(batch) || results[batch[d.Index].orig] != nil || len(d.Embedding) != e.dims {
+				return nil, fmt.Errorf("invalid embedding index %d or dimension %d (expected %d)", d.Index, len(d.Embedding), e.dims)
+			}
+			results[batch[d.Index].orig] = d.Embedding
 		}
 	}
 	return results, nil
+}
+
+func (e *openAIEmbedder) request(ctx context.Context, r oai.EmbeddingRequest) (oai.EmbeddingResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	for attempt := 0; ; attempt++ {
+		resp, err := e.client.CreateEmbeddings(ctx, r)
+		if err == nil || attempt >= 2 || ctx.Err() != nil {
+			return resp, err
+		}
+		var api *oai.APIError
+		var req *oai.RequestError
+		var network net.Error
+		status := 0
+		if errors.As(err, &api) {
+			status = api.HTTPStatusCode
+		} else if errors.As(err, &req) {
+			status = req.HTTPStatusCode
+		}
+		if status != 429 && status < 500 && !errors.As(err, &network) {
+			return resp, err
+		}
+		select {
+		case <-ctx.Done():
+			return resp, ctx.Err()
+		case <-time.After((300 * time.Millisecond) << attempt):
+		}
+	}
 }

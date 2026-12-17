@@ -1,16 +1,18 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/user/kb/internal/config"
 	"github.com/user/kb/internal/adapters/confluence"
 	"github.com/user/kb/internal/adapters/file"
 	"github.com/user/kb/internal/chunker"
+	"github.com/user/kb/internal/config"
 	"github.com/user/kb/internal/embedder"
 	"github.com/user/kb/internal/ingest"
 	"github.com/user/kb/internal/provider"
@@ -38,9 +40,7 @@ func progressPrinter(label string) ingest.ProgressFunc {
 			symbol = "✗"
 		}
 		title := e.Title
-		if len(title) > 60 {
-			title = title[:57] + "..."
-		}
+		title = truncate(title, 60)
 		fmt.Fprintf(os.Stdout, "[%4d] %s %-8s  %s\n", e.Total, symbol, e.Action, title)
 	}
 }
@@ -87,16 +87,20 @@ func init() {
 }
 
 func newIngester(cfg *config.Config) (*ingest.Ingester, store.Store, error) {
-	st, err := store.NewSQLite(cfg.DB.Path)
+	st, err := openStore()
 	if err != nil {
 		return nil, nil, fmt.Errorf("open store: %w", err)
 	}
 	emb, err := embedder.New(cfg.Embedder, cfg.Providers)
 	if err != nil {
+		st.Close()
 		return nil, nil, fmt.Errorf("create embedder: %w", err)
 	}
 	c := chunker.New(cfg.Chunker.ChunkSize, cfg.Chunker.ChunkOverlap)
-	return ingest.New(st, c, emb), st, nil
+	ing := ingest.New(st, c, emb)
+	ing.Workers = cfg.Workers
+	ing.Revision = fmt.Sprintf("v2:%d:%d:%v", c.ChunkSize, c.ChunkOverlap, cfg.Vision)
+	return ing, st, nil
 }
 
 func buildFileOptions(cfg *config.Config) (file.Options, error) {
@@ -126,12 +130,16 @@ func runIngestAll(cmd *cobra.Command, args []string) error {
 	}
 	defer st.Close()
 
+	var failures []error
 	for _, src := range cfg.Sources {
+		if err := cmd.Context().Err(); err != nil {
+			return err
+		}
 		if err := runSource(cmd, ing, src, flagAllForce); err != nil {
-			fmt.Fprintf(os.Stderr, "error ingesting %s: %v\n", src.Type, err)
+			failures = append(failures, fmt.Errorf("%s: %w", repairSourceKey(src), err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func runSource(cmd *cobra.Command, ing *ingest.Ingester, src config.SourceConfig, force bool) error {
@@ -155,16 +163,28 @@ func runSource(cmd *cobra.Command, ing *ingest.Ingester, src config.SourceConfig
 		if err != nil {
 			return err
 		}
-		fmt.Printf("file %s: ingested=%d skipped=%d pruned=%d errors=%d\n",
-			src.Path, stats.Ingested, stats.Skipped, stats.Pruned, stats.Errors)
+		fmt.Printf("file %s: ingested=%d skipped=%d pruned=%d errors=%d reused_vectors=%d\n",
+			src.Path, stats.Ingested, stats.Skipped, stats.Pruned, stats.Errors, stats.Reused)
+		return statsError(stats)
 	case "confluence":
 		s := confluence.New(cfg.Confluence, src.Space, src.PageID)
 		stats, err := ing.RunWithProgress(ctx, s, "confluence", force, progressPrinter(src.Space))
 		if err != nil {
 			return err
 		}
-		fmt.Printf("confluence %s: ingested=%d skipped=%d pruned=%d errors=%d\n",
-			src.Space, stats.Ingested, stats.Skipped, stats.Pruned, stats.Errors)
+		fmt.Printf("confluence %s: ingested=%d skipped=%d pruned=%d errors=%d reused_vectors=%d\n",
+			src.Space, stats.Ingested, stats.Skipped, stats.Pruned, stats.Errors, stats.Reused)
+		return statsError(stats)
+	}
+	return fmt.Errorf("unknown source type %q", src.Type)
+}
+
+type documentErrors int
+
+func (n documentErrors) Error() string { return fmt.Sprintf("%d document errors", int(n)) }
+func statsError(stats ingest.IngestStats) error {
+	if stats.Errors > 0 {
+		return documentErrors(stats.Errors)
 	}
 	return nil
 }
@@ -176,10 +196,9 @@ func runIngestFile(cmd *cobra.Command, args []string) error {
 	}
 	exts := strings.Split(flagExt, ",")
 
-	// Register/update in config — always store absolute path
-	registerSource(config.SourceConfig{
+	source := config.SourceConfig{
 		Type: "file", Path: absPath, Recursive: flagRecursive, Extensions: exts,
-	})
+	}
 
 	ing, st, err := newIngester(cfg)
 	if err != nil {
@@ -187,25 +206,13 @@ func runIngestFile(cmd *cobra.Command, args []string) error {
 	}
 	defer st.Close()
 
-	ctx := cmd.Context()
-	opts, err := buildFileOptions(cfg)
-	if err != nil {
-		return err
-	}
-	src := file.New(absPath, flagRecursive, exts, opts)
-	stats, err := ing.RunWithProgress(ctx, src, "file", flagFileForce, progressPrinter(absPath))
-	if err != nil {
-		return err
-	}
-	fmt.Printf("ingested=%d skipped=%d pruned=%d errors=%d\n",
-		stats.Ingested, stats.Skipped, stats.Pruned, stats.Errors)
-	return nil
+	return syncAndRegister(cmd, ing, source, flagFileForce)
 }
 
 func runIngestConfluence(cmd *cobra.Command, args []string) error {
-	registerSource(config.SourceConfig{
+	source := config.SourceConfig{
 		Type: "confluence", Space: flagSpace, PageID: flagPageID,
-	})
+	}
 
 	ing, st, err := newIngester(cfg)
 	if err != nil {
@@ -213,30 +220,25 @@ func runIngestConfluence(cmd *cobra.Command, args []string) error {
 	}
 	defer st.Close()
 
-	ctx := cmd.Context()
-	src := confluence.New(cfg.Confluence, flagSpace, flagPageID)
-	stats, err := ing.RunWithProgress(ctx, src, "confluence", flagConfForce, progressPrinter(flagSpace))
-	if err != nil {
+	return syncAndRegister(cmd, ing, source, flagConfForce)
+}
+
+func syncAndRegister(cmd *cobra.Command, ing *ingest.Ingester, source config.SourceConfig, force bool) error {
+	err := runSource(cmd, ing, source, force)
+	var partial documentErrors
+	if err != nil && !errors.As(err, &partial) {
 		return err
 	}
-	fmt.Printf("ingested=%d skipped=%d pruned=%d errors=%d\n",
-		stats.Ingested, stats.Skipped, stats.Pruned, stats.Errors)
-	return nil
+	return errors.Join(err, registerSource(source))
 }
 
 // registerSource upserts a source in config and saves it.
-func registerSource(src config.SourceConfig) {
-	for i, s := range cfg.Sources {
-		if s.Type == src.Type && s.Path == src.Path && s.Space == src.Space {
-			cfg.Sources[i] = src
-			if err := config.Save(cfg); err != nil {
-				fmt.Fprintf(os.Stderr, "warning: could not save config: %v\n", err)
-			}
-			return
+func registerSource(src config.SourceConfig) error {
+	for _, s := range cfg.Sources {
+		if s.Type == src.Type && s.Path == src.Path && s.Space == src.Space && s.PageID == src.PageID && s.Recursive == src.Recursive && slices.Equal(s.Extensions, src.Extensions) {
+			return nil
 		}
 	}
 	cfg.Sources = append(cfg.Sources, src)
-	if err := config.Save(cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not save config: %v\n", err)
-	}
+	return config.SaveSources(cfg.Sources)
 }

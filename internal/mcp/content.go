@@ -19,32 +19,33 @@ func reconstructContent(chunks []store.Chunk) string {
 		return ordered[i].ChunkIndex < ordered[j].ChunkIndex
 	})
 
-	result := strings.Fields(ordered[0].Content)
-	for _, chunk := range ordered[1:] {
-		words := strings.Fields(chunk.Content)
-		overlap := longestOverlap(result, words)
-		result = append(result, words[overlap:]...)
-	}
-	return strings.Join(result, " ")
-}
-
-func longestOverlap(previous, current []string) int {
-	max := len(previous)
-	if len(current) < max {
-		max = len(current)
-	}
-	for size := max; size > 0; size-- {
-		start := len(previous) - size
-		matches := true
-		for i := 0; i < size; i++ {
-			if previous[start+i] != current[i] {
-				matches = false
+	var result strings.Builder
+	result.WriteString(ordered[0].Content)
+	for i, chunk := range ordered[1:] {
+		prev := result.String()
+		next := chunk.Content
+		if chunk.Page != ordered[i].Page || chunk.Section != ordered[i].Section {
+			if !strings.HasSuffix(prev, "\n") {
+				result.WriteByte('\n')
+			}
+			result.WriteString(next)
+			continue
+		}
+		if chunk.InputHash != "" {
+			result.WriteString(next[min(chunk.Overlap, len(next)):])
+			continue
+		}
+		match := 0
+		for n := min(len(prev), len(next)); n >= 2; n-- {
+			if strings.HasSuffix(prev, next[:n]) {
+				match = n
 				break
 			}
 		}
-		if matches {
-			return size
+		if match == 0 && !strings.HasSuffix(result.String(), "\n") && !strings.HasSuffix(prev, " ") && !strings.HasPrefix(next, " ") {
+			result.WriteString(" ")
 		}
+		result.WriteString(next[match:])
 	}
-	return 0
+	return result.String()
 }

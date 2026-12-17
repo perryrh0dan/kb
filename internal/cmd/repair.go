@@ -3,15 +3,13 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/user/kb/internal/config"
 	"github.com/user/kb/internal/adapters"
 	"github.com/user/kb/internal/adapters/confluence"
 	"github.com/user/kb/internal/adapters/file"
-	"github.com/user/kb/internal/store"
+	"github.com/user/kb/internal/config"
 )
 
 var (
@@ -36,7 +34,7 @@ func init() {
 }
 
 func runRepair(cmd *cobra.Command, args []string) error {
-	st, err := store.NewSQLite(cfg.DB.Path)
+	st, err := openStore()
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
@@ -98,11 +96,12 @@ func runRepair(cmd *cobra.Command, args []string) error {
 	}
 
 	// Re-ingest resolvable orphans.
-	ing, _, err := newIngester(cfg)
+	ing, repairStore, err := newIngester(cfg)
 	if err != nil {
 		return err
 	}
 
+	defer repairStore.Close()
 	var totalRepaired, totalErrors int
 	for _, group := range groupMap {
 		adapter, err := buildRepairAdapter(group.src)
@@ -115,6 +114,7 @@ func runRepair(cmd *cobra.Command, args []string) error {
 		stats, err := ing.RepairDocuments(ctx, group.docs, adapter, progressPrinter(repairSourceKey(group.src)))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error during repair of %s: %v\n", repairSourceKey(group.src), err)
+			totalErrors++
 		}
 		totalRepaired += stats.Ingested
 		totalErrors += stats.Errors
@@ -144,6 +144,9 @@ func runRepair(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("\nrepaired=%d errors=%d\n", totalRepaired, totalErrors)
+	if totalErrors > 0 {
+		return fmt.Errorf("%d repair errors", totalErrors)
+	}
 	return nil
 }
 
@@ -152,7 +155,7 @@ func findRepairSource(sources []config.SourceConfig, docID string) (config.Sourc
 	for _, src := range sources {
 		switch src.Type {
 		case "confluence":
-			if strings.HasPrefix(docID, "confluence://"+src.Space+"/") {
+			if confluence.New(cfg.Confluence, src.Space, src.PageID).Includes(docID) {
 				return src, true
 			}
 		case "file":
@@ -172,9 +175,9 @@ func findRepairSource(sources []config.SourceConfig, docID string) (config.Sourc
 func repairSourceKey(src config.SourceConfig) string {
 	switch src.Type {
 	case "confluence":
-		return "confluence:" + src.Space
+		return "confluence:" + src.Space + "/" + src.PageID
 	case "file":
-		return "file:" + filepath.Base(src.Path)
+		return "file:" + src.Path
 	}
 	return src.Type
 }
